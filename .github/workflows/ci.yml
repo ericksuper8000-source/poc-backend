@@ -1,0 +1,167 @@
+name: ci-tag
+
+# El tag decide el destino. Solo los tags cr-uat1* disparan este pipeline.
+on:
+  push:
+    tags:
+      - 'cr-uat1*'
+
+permissions:
+  contents: read
+  packages: write
+
+# Evita dos deploys simultáneos del mismo micro.
+concurrency:
+  group: ci-${{ github.repository }}-uat1
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  build-deploy:
+    name: Build, scan y deploy
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar tag
+        id: config
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+
+          if [[ ! "$TAG" =~ ^(cr)-(uat|dev|prod)([0-9]+)(-.*)?$ ]]; then
+            echo "::error::Tag inválido: $TAG (formato esperado: cr-<uat|dev|prod><instancia>[-...])"
+            exit 1
+          fi
+
+          TARGET_ENV="${BASH_REMATCH[2]}"
+          INSTANCE="${BASH_REMATCH[3]}"
+          IMAGE_TAG="${TARGET_ENV}${INSTANCE}-${GITHUB_RUN_NUMBER}-${GITHUB_SHA::8}"
+          VALUES_FILE="cr/${TARGET_ENV}/${INSTANCE}/values.yaml"
+
+          echo "target_env=$TARGET_ENV" >> "$GITHUB_OUTPUT"
+          echo "instance=$INSTANCE" >> "$GITHUB_OUTPUT"
+          echo "image_tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+          echo "values_file=$VALUES_FILE" >> "$GITHUB_OUTPUT"
+          echo "image=${REGISTRY}/${GITHUB_REPOSITORY}:${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+
+          echo "Tag $TAG -> ambiente=$TARGET_ENV instancia=$INSTANCE"
+          echo "Imagen: ${REGISTRY}/${GITHUB_REPOSITORY}:${IMAGE_TAG}"
+
+      - name: Login a ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Probar sintaxis
+        run: node --check server.js
+
+      - name: Preparar buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Construir imagen
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ${{ steps.config.outputs.image }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.config.outputs.image_tag }}
+
+      - name: Escanear con Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ steps.config.outputs.image }}
+          format: table
+          exit-code: '1'
+          ignore-unfixed: false
+          vuln-type: os,library
+          severity: CRITICAL
+
+      - name: Publicar imagen
+        run: docker push "${{ steps.config.outputs.image }}"
+
+      - name: Obtener digest
+        id: digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIGEST=$(docker buildx imagetools inspect "${{ steps.config.outputs.image }}" --format '{{json .Manifest.Digest}}' | tr -d '"')
+
+          if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Digest inválido: $DIGEST"
+            exit 1
+          fi
+
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "Imagen publicada: ${REGISTRY}/${GITHUB_REPOSITORY}@${DIGEST}"
+
+      - name: Instalar yq
+        run: |
+          curl -fsSL -o /tmp/yq https://github.com/mikefarah/yq/releases/download/v4.54.3/yq_linux_amd64
+          sudo install -m 0755 /tmp/yq /usr/local/bin/yq
+          yq --version
+
+      - name: Clonar repo -ops
+        env:
+          OPS_DEPLOY_KEY: ${{ secrets.OPS_DEPLOY_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s' "$OPS_DEPLOY_KEY" | tr -d '\r' > ~/.ssh/id_ed25519
+          printf '\n' >> ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+          git clone "git@github.com:${GITHUB_REPOSITORY}-ops.git" ops
+
+      - name: Actualizar values.yaml y commit
+        working-directory: ops
+        env:
+          VALUES_FILE: ${{ steps.config.outputs.values_file }}
+          IMAGE_REF: ${{ env.REGISTRY }}/${{ github.repository }}@${{ steps.digest.outputs.digest }}
+          IMAGE_TAG: ${{ steps.config.outputs.image_tag }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! -f "$VALUES_FILE" ]]; then
+            echo "::error::No existe $VALUES_FILE en el repo -ops"
+            exit 1
+          fi
+
+          yq -i '.image = strenv(IMAGE_REF) | .appVersion = strenv(IMAGE_TAG)' "$VALUES_FILE"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$VALUES_FILE"
+
+          if git diff --cached --quiet; then
+            echo "Sin cambios en $VALUES_FILE"
+            exit 0
+          fi
+
+          git commit -m "deploy ${TAG} ${IMAGE_TAG}"
+          git push origin HEAD:main
+
+      - name: Resumen
+        if: always()
+        run: |
+          {
+            echo "### CI por tag"
+            echo ""
+            echo "- Tag: \`${{ github.ref_name }}\`"
+            echo "- Imagen: \`${{ steps.config.outputs.image }}\`"
+            echo "- Digest: \`${{ steps.digest.outputs.digest }}\`"
+            echo "- Values: \`${{ steps.config.outputs.values_file }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
